@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -16,14 +16,18 @@ import { mentions, type BoardEvent } from "../board.ts";
 import { Swarm } from "../swarm.ts";
 import { BoardView, tray } from "../ui.ts";
 
-function fixture(t: TestContext, replies: (ToolCall | string | Error)[] = [], extraTools?: unknown) {
+type FixtureOptions = { swarm?: Record<string, unknown>; sessionFile?: string; cost?: number };
+
+function fixture(t: TestContext, replies: (ToolCall | string | Error)[] = [], extraTools?: unknown, options: FixtureOptions = {}) {
   const saved: BoardEvent[] = [];
   let assistantMessage: AssistantMessage;
   const calls: Context[] = [];
   const model = { provider: "mock", id: "one", api: "openai-completions" } as const;
+  // Finish-mechanics tests predate required verification; verification tests turn it back on.
+  const swarmSettings = { requireVerifier: false, ...(extraTools === undefined ? {} : { extraTools }), ...options.swarm };
   const pi = {
     getActiveTools: () => ["read", "write", "bash"],
-    getSettings: () => extraTools === undefined ? {} : { swarm: { extraTools } },
+    getSettings: () => ({ swarm: swarmSettings }),
     appendEntry: (_: string, event: BoardEvent) => saved.push(event),
     appendUsage() {},
   } as unknown as ExtensionAPI;
@@ -35,7 +39,10 @@ function fixture(t: TestContext, replies: (ToolCall | string | Error)[] = [], ex
     scopedModels: [],
     isIdle: () => true,
     ui: { notify() {} },
-    sessionManager: { getBranch: () => saved.map((data) => ({ type: "custom", customType: "pi-swarm-v1", data })) },
+    sessionManager: {
+      getBranch: () => saved.map((data) => ({ type: "custom", customType: "pi-swarm-v1", data })),
+      ...(options.sessionFile && { getSessionFile: () => options.sessionFile, getSessionId: () => "session-1" }),
+    },
     modelRegistry: {
       getAvailable: () => [model, { ...model, id: "two" }],
       streamSimple(_: unknown, context: Context) {
@@ -55,7 +62,7 @@ function fixture(t: TestContext, replies: (ToolCall | string | Error)[] = [], ex
             cacheRead: 0,
             cacheWrite: 0,
             totalTokens: 0,
-            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: options.cost ?? 0 },
           },
         };
         assistantMessage = msg;
@@ -86,7 +93,7 @@ function fixture(t: TestContext, replies: (ToolCall | string | Error)[] = [], ex
   };
   t.after(() => s.stop());
   s.start("Investigate 中文 🐝");
-  return { s, calls, nested };
+  return { s, calls, nested, saved };
 }
 
 function call(name: string, args = {}): ToolCall {
@@ -878,4 +885,96 @@ test("public plans cover actual workers exactly once, excluding observers", asyn
   assert.equal(s.board.plan, undefined);
   await s.manage({ action: "plan", plan });
   assert.deepEqual(s.overview().plan, plan);
+});
+
+test("finish requires an independent verifier report after the last writer report", async (t) => {
+  const replies: (ToolCall | string | Error)[] = [call("post_to_board", { message: "@coordinator fixed", status: "done" })];
+  // requireVerifier undefined is the shipped default: on.
+  const { s } = fixture(t, replies, undefined, { swarm: { requireVerifier: undefined } });
+  await s.manage({ action: "add", name: "dev", brief: "fix" });
+  await s.waitForWorkers();
+  await assert.rejects(s.manage({ action: "finish", summary: "Done" }), /@verifier/);
+  replies.push(call("post_to_board", { message: "@coordinator npm test passed", status: "done" }));
+  await s.manage({ action: "add", name: "verifier", brief: "run the tests, do not edit" });
+  await s.waitForWorkers();
+  s.post("dev", "@coordinator changed one more line", "done");
+  await assert.rejects(s.manage({ action: "finish", summary: "Done" }), /re-check/);
+  replies.push(call("post_to_board", { message: "@coordinator re-ran npm test, passed", status: "done" }));
+  s.wake(s.member("verifier"), { text: "re-check" });
+  await s.waitForWorkers();
+  assert.match(await s.manage({ action: "finish", summary: "Done" }), /Task complete/);
+});
+
+test("read-only swarms and swarm.requireVerifier=false finish without a verifier", async (t) => {
+  const report = () => [call("post_to_board", { message: "@coordinator found it", status: "done" })];
+  const readOnly = fixture(t, report(), undefined, { swarm: { requireVerifier: true } });
+  await readOnly.s.manage({ action: "add", name: "scout", brief: "inspect", readOnly: true });
+  await readOnly.s.waitForWorkers();
+  assert.match(await readOnly.s.manage({ action: "finish", summary: "Found" }), /Task complete/);
+  const optOut = fixture(t, report(), undefined, { swarm: { requireVerifier: false } });
+  await optOut.s.manage({ action: "add", name: "dev", brief: "fix" });
+  await optOut.s.waitForWorkers();
+  assert.match(await optOut.s.manage({ action: "finish", summary: "Fixed" }), /Task complete/);
+});
+
+test("adding writers without enough verifiers suggests one per two to four writers", async (t) => {
+  const { s } = fixture(t, [], undefined, { swarm: { requireVerifier: true } });
+  assert.doesNotMatch(await s.manage({ action: "add", name: "dev", brief: "fix" }), /Add @verifier/);
+  assert.match(await s.manage({ action: "add", name: "fix", count: 4, brief: "fix" }), /Add @verifier/);
+  await s.manage({ action: "add", name: "verifier", brief: "check" });
+  await s.manage({ action: "add", name: "verifier-2", brief: "check" });
+  assert.doesNotMatch(await s.manage({ action: "add", name: "docs", brief: "write" }), /Add @verifier/);
+  await s.waitForWorkers();
+});
+
+test("spend limit halts workers until the next explicit task", async (t) => {
+  const { s, calls } = fixture(t, [], undefined, { swarm: { maxCost: 0.05 }, cost: 0.03 });
+  await s.manage({ action: "add", name: "scout", brief: "inspect", readOnly: true });
+  await s.waitForWorkers();
+  assert.equal(s.reports.length, 0);
+  s.wake(s.member("scout"), { text: "again" });
+  await s.waitForWorkers();
+  assert.match(s.reports.join("\n"), /spend limit/);
+  assert.match(s.status(), /Halted/);
+  const used = calls.length;
+  s.wake(s.member("scout"), { text: "more" });
+  await s.waitForWorkers();
+  assert.equal(calls.length, used);
+  assert.equal(s.reports.filter((r) => /spend limit/.test(r)).length, 1);
+  s.resume("Look again");
+  s.wake(s.member("scout"), { text: "new task" });
+  await s.waitForWorkers();
+  assert.equal(calls.length, used + 1);
+});
+
+test("time limit halts the swarm from the watch timer", async (t) => {
+  const { s, calls } = fixture(t, [], undefined, { swarm: { maxMinutes: 1 } });
+  await s.manage({ action: "add", name: "scout", brief: "inspect", readOnly: true });
+  await s.waitForWorkers();
+  s.checkLimits(Date.now() + 30_000);
+  assert.equal(s.reports.length, 0);
+  s.checkLimits(Date.now() + 61_000);
+  assert.match(s.reports.join("\n"), /time limit/);
+  const used = calls.length;
+  s.wake(s.member("scout"), { text: "more" });
+  await s.waitForWorkers();
+  assert.equal(calls.length, used);
+});
+
+test("worker conversations go to a private sidecar file, not the session", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "swarm-history-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const { s, saved } = fixture(t, [], undefined, { sessionFile: join(dir, "session.jsonl") });
+  await s.manage({ action: "add", name: "scout", brief: "inspect", readOnly: true });
+  await s.waitForWorkers();
+  assert.ok(s.board.history.get("scout")?.length);
+  assert.equal(saved.some((event) => event.type === "history"), false);
+  const file = s.historyFile!;
+  assert.equal((await stat(file)).mode & 0o777, 0o600);
+  assert.match(await readFile(file, "utf8"), /"name":"scout"/);
+  const restored = new Swarm(s.pi, s.ctx);
+  t.after(() => restored.stop());
+  restored.restore();
+  // Session entries round-trip through JSON too, which drops undefined fields.
+  assert.equal(JSON.stringify([...restored.board.history]), JSON.stringify([...s.board.history]));
 });

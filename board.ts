@@ -19,6 +19,8 @@ export type Member = {
   cursor: number;
   started: number;
   activity: string;
+  /** Model spend in USD reported by the provider for this member. */
+  cost?: number;
 };
 export type Post = {
   id: number;
@@ -49,6 +51,16 @@ export type BoardEvent =
 
 export function observer(name: string) {
   return name === "monitor" || name === "narrator";
+}
+
+/** Members named `verifier`, `verifier-N`, or in the `verifier` group check other members' work. */
+export function isVerifier(m: Pick<Member, "name" | "group">) {
+  return /^verifier(?:-|$)/.test(m.name) || m.group === "verifier";
+}
+
+/** Workers that can change files and therefore need independent verification. */
+export function isWriter(m: Member) {
+  return m.name !== "coordinator" && !observer(m.name) && !m.readOnly && !isVerifier(m);
 }
 
 export function mentions(body: string) {

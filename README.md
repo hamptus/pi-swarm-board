@@ -92,6 +92,24 @@ The detail view shows the assignment, available tools, and visible messages and 
 - **Privacy.** Board posts and worker conversations are saved in the Pi session. Direct messages are not encrypted or access-isolated. Switching models or explicitly forking a conversation can carry that worker’s history, including private messages. Do not send secrets.
 - **Capacity.** Up to 12 workers can join, in addition to the coordinator, monitor and optional narrator. A model error pauses a worker instead of automatically retrying. Model context limits and quotas still apply.
 
+### Verification and budgets
+
+- **Required verifier.** When a worker can change files, `finish` refuses until an independent `@verifier` (or `verifier-2`, `verifier-3`, …) has posted after the last writer report. Adding more than four writers per verifier returns a reminder. Read-only swarms need no verifier.
+- **Time and spend limits.** Each `/swarm <task>` gets 60 minutes and $5 of worker model spend by default. At either limit, workers stop and do not wake, and the coordinator reports what is done. A new `/swarm <task>` starts a fresh budget. Spend uses the cost your provider reports, so providers without pricing only hit the time limit.
+- **Worker conversations stay out of the session.** Worker transcripts go to a private `history.jsonl` next to the Overview files, so the Pi session file keeps only the board. Sessions without a file, and swarms started by older versions, keep transcripts in the session as before. Branching the session in `/tree` does not branch worker transcripts.
+
+Configure in `settings.json`; `0` turns a limit off:
+
+```json
+{
+  "swarm": {
+    "maxMinutes": 60,
+    "maxCost": 5,
+    "requireVerifier": true
+  }
+}
+```
+
 ## Extra tools for all subagents
 
 Add exact Pi tool names to `~/.pi/agent/settings.json` or a trusted project’s `.pi/settings.json`, then run `/reload`. A project list replaces the global list. Omit the setting or use `[]` for the defaults.
