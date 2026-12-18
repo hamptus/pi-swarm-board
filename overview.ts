@@ -298,6 +298,15 @@ export function overviewDir(root: string, sessionId: string, swarmId: string) {
   return join(root, segment(sessionId), segment(swarmId));
 }
 
+// Creates the private per-session, per-swarm directory and returns its path.
+export function ensureOverviewDir(root: string, sessionId: string, swarmId: string) {
+  const dir = overviewDir(root, sessionId, swarmId);
+  privateDir(root);
+  privateDir(join(root, segment(sessionId)));
+  privateDir(dir);
+  return dir;
+}
+
 function privateDir(path: string) {
   mkdirSync(path, { recursive: true, mode: 0o700 });
   const stat = lstatSync(path);
@@ -331,13 +340,10 @@ function atomicWrite(path: string, json: string) {
 }
 
 export function writeOverview(root: string, sessionId: string, swarmId: string, overview: Overview) {
-  const dir = overviewDir(root, sessionId, swarmId);
   const plan = JSON.stringify(overview.plan);
   const view = JSON.stringify(overview.view);
   if ([plan, view].some((data) => Buffer.byteLength(data) >= 65536)) throw new Error("Overview exceeds 64 KiB");
-  privateDir(root);
-  privateDir(join(root, segment(sessionId)));
-  privateDir(dir);
+  const dir = ensureOverviewDir(root, sessionId, swarmId);
   const planPath = join(dir, "plan.json");
   if (!samePlan(planPath, plan)) atomicWrite(planPath, plan);
   atomicWrite(join(dir, "view.json"), view);

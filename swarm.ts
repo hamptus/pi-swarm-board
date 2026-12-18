@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import timers from "node:timers/promises";
@@ -7,8 +7,8 @@ import { StringEnum, type ImageContent } from "@earendil-works/pi-ai";
 import { stripFrontmatter, type ExtensionAPI, type ExtensionContext, type ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { Type, type Static, type TSchema } from "typebox";
 import { Value } from "typebox/value";
-import { Board, formatPost, observer, stages, type BoardEvent, type Member, type Narration, type Stage } from "./board.ts";
-import { buildOverview, overviewDir, overviewWorkers, writeOverview, type Overview } from "./overview.ts";
+import { Board, formatPost, isVerifier, isWriter, observer, stages, type BoardEvent, type Member, type Narration, type Stage } from "./board.ts";
+import { buildOverview, ensureOverviewDir, overviewDir, overviewWorkers, writeOverview, type Overview } from "./overview.ts";
 import { workingCopy, cleanCopy } from "./workspace.ts";
 
 const inspect = ["read", "ls", "find", "grep"];
@@ -168,6 +168,13 @@ export class Swarm {
   private workVersion = 0;
   private timer?: ReturnType<typeof setInterval>;
   private directTurn = false;
+  // Budget for the current task: wall clock since it started and spend since then.
+  private taskStarted = Date.now();
+  private costBaseline = 0;
+  /** Why workers were stopped, until the user starts a new task. */
+  halted?: string;
+  /** Private sidecar file holding worker conversations, when the session has a file. */
+  historyFile?: string;
   visibleReply = false;
   private reminded = false;
   changed: (event?: BoardEvent) => void = () => {};
@@ -180,6 +187,11 @@ export class Swarm {
     this.ctx = ctx;
     this.board.save = (event) => {
       if (this.lifetime.signal.aborted) return;
+      // Worker transcripts are large. Keep them out of the session file when a private sidecar is available.
+      if (event.type === "history" && this.saveHistory(event)) {
+        this.changed(event);
+        return;
+      }
       pi.appendEntry("pi-swarm-v1", event);
       // Project public data only. Cursors, model transcripts and tool progress aren't Overview changes.
       const update = (event.type === "post" && !event.post.final) || event.type === "title" || event.type === "plan" ||
@@ -193,6 +205,97 @@ export class Swarm {
 
   overview() {
     return this.snapshot ??= buildOverview(this.board);
+  }
+
+  private historyPath() {
+    const file = this.ctx.sessionManager.getSessionFile?.();
+    if (!file || !isAbsolute(file) || !this.board.id) return;
+    return { root: join(dirname(file), "swarm"), session: this.ctx.sessionManager.getSessionId() };
+  }
+
+  private saveHistory(event: BoardEvent) {
+    const where = this.historyPath();
+    if (!where) return false;
+    try {
+      const path = join(ensureOverviewDir(where.root, where.session, this.board.id!), "history.jsonl");
+      appendFileSync(path, `${JSON.stringify(event)}\n`, { mode: 0o600 });
+      this.historyFile = path;
+      return true;
+    } catch {
+      return false; // Fall back to the session file rather than lose the conversation.
+    }
+  }
+
+  private loadHistory() {
+    const where = this.historyPath();
+    if (!where) return;
+    const path = join(overviewDir(where.root, where.session, this.board.id!), "history.jsonl");
+    if (!existsSync(path)) return;
+    this.historyFile = path;
+    for (const line of readFileSync(path, "utf8").split("\n")) {
+      if (!line) continue;
+      try {
+        const event = JSON.parse(line) as BoardEvent;
+        if (event.type === "history") this.board.apply(event);
+      } catch {
+        // A torn final line after a crash loses at most one message.
+      }
+    }
+  }
+
+  private settings() {
+    const raw = (this.pi.getSettings() as { swarm?: Record<string, unknown> }).swarm ?? {};
+    const limit = (value: unknown, fallback: number) =>
+      typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : fallback;
+    return {
+      maxMinutes: limit(raw.maxMinutes, 60),
+      maxCost: limit(raw.maxCost, 5),
+      requireVerifier: raw.requireVerifier !== false,
+    };
+  }
+
+  private spent() {
+    return this.board.roster.reduce((total, m) => total + (m.cost ?? 0), 0);
+  }
+
+  private resetBudget() {
+    this.taskStarted = Date.now();
+    this.costBaseline = this.spent();
+    this.halted = undefined;
+  }
+
+  /** Stops workers once the task passes swarm.maxMinutes or swarm.maxCost (0 disables either). */
+  checkLimits(now = Date.now()) {
+    if (!this.active || this.halted || this.board.completed) return;
+    const { maxMinutes, maxCost } = this.settings();
+    const spent = this.spent() - this.costBaseline;
+    const reason =
+      maxCost > 0 && spent >= maxCost
+        ? `spend limit ($${spent.toFixed(2)} of $${maxCost.toFixed(2)})`
+        : maxMinutes > 0 && now - this.taskStarted >= maxMinutes * 60000
+          ? `time limit (${maxMinutes} min)`
+          : undefined;
+    if (!reason) return;
+    this.halted = reason;
+    for (const [name, queue] of this.inbox) if (name !== "coordinator") queue.splice(0);
+    for (const agent of this.agents.values()) agent.abort();
+    this.ctx.ui.notify(`Swarm halted at the ${reason}.`, "warning");
+    this.wake(this.member("coordinator"), {
+      text: `Swarm halted at the ${reason}. Workers are stopped and will not wake. Do not assign more work. Tell the user what is done and what remains. They can continue with a new /swarm <task>, or raise swarm.maxMinutes or swarm.maxCost in settings.`,
+    });
+  }
+
+  private verificationGap() {
+    if (!this.settings().requireVerifier) return;
+    const posts = this.board.posts.slice(this.board.taskAfter);
+    const writers = new Set(this.board.roster.filter(isWriter).map((m) => m.name));
+    const lastWrite = posts.findLast((p) => writers.has(p.author));
+    if (!lastWrite) return;
+    const verifiers = this.board.roster.filter((m) => isVerifier(m) && m.state !== "killed").map((m) => m.name);
+    if (!verifiers.length)
+      return `Verification required: add an independent @verifier (one per 2–4 writers) to check @${lastWrite.author}'s work (#${lastWrite.id}), then retry finish. The user can turn this off with swarm.requireVerifier: false.`;
+    if (!posts.some((p) => p.id > lastWrite.id && verifiers.includes(p.author)))
+      return `Ask @${verifiers[0]} to re-check after #${lastWrite.id} by @${lastWrite.author}, then retry finish.`;
   }
 
   private refreshOverview() {
@@ -239,12 +342,16 @@ export class Swarm {
     if (!this.ctx.model) throw new Error("Select a model first with /model.");
     this.board.record({ type: "start", id: crypto.randomUUID(), goal, title: goal.replace(/\s+/g, " ").slice(0, 52) });
     this.board.update(this.newMember("coordinator", goal));
+    this.resetBudget();
     this.watch();
   }
 
   private watch() {
     if (this.timer) clearInterval(this.timer);
-    this.timer = setInterval(() => this.checkStall(), 5000);
+    this.timer = setInterval(() => {
+      this.checkLimits();
+      this.checkStall();
+    }, 5000);
     this.timer.unref();
   }
 
@@ -280,6 +387,8 @@ export class Swarm {
       this.board.apply(event);
     }
     if (legacy === "chat") this.board.apply({ type: "complete" });
+    this.loadHistory();
+    this.resetBudget();
     for (const m of this.board.roster) {
       if (m.state === "working") m.state = "waiting";
       m.activity = "";
@@ -342,6 +451,7 @@ export class Swarm {
         (m) =>
           `@${m.name}: ${m.state} / ${m.stage} · ${m.model} · ${m.cwd}${m.branch ? ` (${m.branch})` : ""}`,
       );
+    if (this.halted) lines.unshift(`Halted at the ${this.halted}. Workers will not wake until a new /swarm <task>.`);
     if (this.overviewDir) lines.push(`Overview and screenshots: ${this.overviewDir}`);
     return lines.join("\n");
   }
@@ -452,6 +562,11 @@ export class Swarm {
       this.board.update(monitor);
       lines.push(this.assign(monitor));
     }
+    const live = this.board.roster.filter((m) => m.state !== "killed");
+    const writers = live.filter(isWriter).length;
+    const verifiers = live.filter(isVerifier).length;
+    if (this.settings().requireVerifier && writers > 1 && writers > verifiers * 4)
+      lines.push(`Add @verifier: ${writers} writers need at least ${Math.ceil(writers / 4)} independent verifier(s), one per 2–4 writers.`);
     return `${lines.join("\n")}\n${this.status()}`;
   }
 
@@ -485,6 +600,7 @@ export class Swarm {
 
   wake(m: Member, wake: Wake) {
     if (!this.active || m.state === "killed" || m.name === "narrator") return;
+    if (this.halted && m.name !== "coordinator") return;
     if (m.name === "coordinator") {
       if (!this.ctx.hasUI) {
         this.reports.push(wake.text);
@@ -516,7 +632,7 @@ export class Swarm {
   private requestNarration() {
     const narrator = this.board.members.get("narrator");
     // Never run a pre-role worker named narrator with its private conversation as an observer.
-    if (!this.active || this.board.completed || !narrator?.narrator || narrator.state === "killed" || narrator.state === "paused") return;
+    if (!this.active || this.halted || this.board.completed || !narrator?.narrator || narrator.state === "killed" || narrator.state === "paused") return;
     const update = { text: "Review the latest public board and Overview. Then wait." };
     const queue = this.inbox.get("narrator");
     if (queue) {
@@ -537,7 +653,10 @@ export class Swarm {
 
   resume(newTask?: string) {
     this.workVersion++;
-    if (newTask) this.board.record({ type: "dispatch", state: "pending", goal: newTask });
+    if (newTask) {
+      this.board.record({ type: "dispatch", state: "pending", goal: newTask });
+      this.resetBudget();
+    }
     if (this.board.completed) {
       this.board.record({ type: "resume" });
       // An explicit task re-arms the stall monitor even before its first dispatch.
@@ -555,6 +674,8 @@ export class Swarm {
     signal?.throwIfAborted();
     const success = "Task complete. Give the user the result now; the team remains on standby until follow-up or /swarm stop.";
     if (this.board.completed) return success;
+    const gap = this.verificationGap();
+    if (gap) throw new Error(gap);
 
     // A done report may reach us one model turn before swarm_wait. Wait only for that batch.
     const working = this.workingWorkers();
@@ -628,7 +749,7 @@ export class Swarm {
         }
       }
     } catch (e) {
-      if (!this.active || this.board.members.get(m.name)?.state === "killed") return;
+      if (!this.active || this.halted || this.board.members.get(m.name)?.state === "killed") return;
       // Provider errors may echo input. Keep details in the local UI, never on the board or in future prompts.
       this.agents.delete(m.name);
       m.state = "paused";
@@ -693,8 +814,11 @@ export class Swarm {
     const agent = new Agent({
       sessionId: crypto.randomUUID(),
       toolExecution: "sequential",
-      streamFn: (model, context, opts) =>
-        this.ctx.modelRegistry.streamSimple(model, context, { ...opts, maxRetries: 0 }),
+      streamFn: (model, context, opts) => {
+        // Abort alone is not enough: a provider that ignores the signal would keep the tool loop going.
+        if (this.halted) throw new Error(`Swarm halted at the ${this.halted}`);
+        return this.ctx.modelRegistry.streamSimple(model, context, { ...opts, maxRetries: 0 });
+      },
       initialState: {
         model,
         thinkingLevel: m.level,
@@ -733,6 +857,10 @@ When waiting for peers or finished, call swarm_wait alone after posting. Do not 
       if (event.type === "tool_execution_end") m.activity = "Thinking";
       if (event.type === "message_end") {
         const message = event.message;
+        if (message.role === "assistant") {
+          m.cost = (m.cost ?? 0) + (message.usage?.cost?.total ?? 0);
+          this.checkLimits();
+        }
         if (message.role === "assistant")
           this.pi.appendUsage({
             kind: "swarm",
